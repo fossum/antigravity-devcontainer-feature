@@ -18,8 +18,21 @@ BACKUP_ON_START="${BACKUP_ON_START:-true}"
 HOST_DIR="${HOST_GEMINI_DIR:-/mnt/host-gemini}"
 DEST_DIR="$TARGET_HOME/.gemini"
 
-if [ ! -d "$HOST_DIR" ] || [ ! -r "$HOST_DIR" ]; then
+if [ ! -d "$HOST_DIR" ] || [ ! -r "$HOST_DIR" ] || [ ! -x "$HOST_DIR" ]; then
     printf 'antigravity-config: host directory %s not found or unreadable; skipping sync.\n' "$HOST_DIR" >&2
+    exit 0
+fi
+
+host_has_entries=0
+for entry in "$HOST_DIR"/* "$HOST_DIR"/.[!.]* "$HOST_DIR"/..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+        host_has_entries=1
+        break
+    fi
+done
+
+if [ "$host_has_entries" -eq 0 ]; then
+    printf 'antigravity-config: host directory %s is empty; skipping sync.\n' "$HOST_DIR" >&2
     exit 0
 fi
 
@@ -28,17 +41,38 @@ backup_settings() {
     [ -f "$src_settings" ] || return 0
 
     backup_dir="$HOST_DIR/.backups"
-    mkdir -p "$backup_dir"
     ts="$(date +%Y%m%d%H%M%S)"
-    cp "$src_settings" "$backup_dir/settings.json.$ts"
+    if ! mkdir -p "$backup_dir" 2>/dev/null || ! cp "$src_settings" "$backup_dir/settings.json.$ts" 2>/dev/null; then
+        printf 'antigravity-config: warning: unable to write backup to %s; continuing sync.\n' "$backup_dir" >&2
+        return 0
+    fi
 
-    count=0
-    for f in $(ls -1r "$backup_dir"/settings.json.* 2>/dev/null || true); do
-        count=$((count + 1))
-        if [ "$count" -gt 5 ]; then
-            rm -f "$f"
+    LC_ALL=C
+    export LC_ALL
+    set -- "$backup_dir"/settings.json.[0-9]*
+    if [ -e "$1" ]; then
+        total=$#
+        if [ "$total" -gt 5 ]; then
+            remove_count=$((total - 5))
+            i=0
+            for f in "$@"; do
+                i=$((i + 1))
+                if [ "$i" -le "$remove_count" ]; then
+                    rm -f "$f" 2>/dev/null || true
+                fi
+            done
         fi
-    done
+    fi
+}
+
+remove_existing_dst() {
+    dst_path="$1"
+    if [ -L "$dst_path" ]; then
+        rm -f "$dst_path"
+    elif [ -e "$dst_path" ]; then
+        chmod -R u+w "$dst_path" 2>/dev/null || true
+        rm -rf "$dst_path"
+    fi
 }
 
 sync_item() {
@@ -59,18 +93,12 @@ sync_item() {
             ln -sfn "$src" "$dst"
             ;;
         copy)
-            if [ -e "$dst" ] || [ -L "$dst" ]; then
-                chmod -R u+w "$dst" 2>/dev/null || true
-                rm -rf "$dst"
-            fi
+            remove_existing_dst "$dst"
             cp -a "$src" "$dst"
             ;;
         readonly)
-            if [ -e "$dst" ] || [ -L "$dst" ]; then
-                chmod -R u+w "$dst" 2>/dev/null || true
-                rm -rf "$dst"
-            fi
-            cp -a "$src" "$dst"
+            remove_existing_dst "$dst"
+            cp -aL "$src" "$dst"
             chmod -R a-w "$dst"
             ;;
         *)

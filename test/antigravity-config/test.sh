@@ -18,7 +18,7 @@ assert_eq() {
 
 cleanup_dir() {
     if [ -d "$1" ]; then
-        chmod -R u+w "$1" 2>/dev/null || true
+        chmod -R u+rwX "$1" 2>/dev/null || true
         rm -rf "$1"
     fi
 }
@@ -97,6 +97,12 @@ PY
     printf 'PASS: test_manifest_and_install\n'
 }
 
+test_executable_scripts() {
+    [ -x "$FEATURE_DIR/install.sh" ] || fail "install.sh must be executable"
+    [ -x "$REPO_ROOT/test/antigravity-config/test.sh" ] || fail "test.sh must be executable"
+    printf 'PASS: test_executable_scripts\n'
+}
+
 test_missing_host_mount() {
     tmpdir="$(mktemp -d)"
     write_env "$tmpdir/env" "$tmpdir/home" "symlink"
@@ -105,6 +111,17 @@ test_missing_host_mount() {
     [ ! -L "$tmpdir/home/.gemini/GEMINI.md" ] || fail "should not create dangling symlink"
     cleanup_dir "$tmpdir"
     printf 'PASS: test_missing_host_mount\n'
+}
+
+test_empty_host_mount_warns_and_exits_zero() {
+    tmpdir="$(mktemp -d)"
+    mkdir -p "$tmpdir/empty-host"
+    write_env "$tmpdir/env" "$tmpdir/home" "symlink"
+    stderr_out="$(ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$tmpdir/empty-host" sh "$SYNC_SCRIPT" 2>&1 >/dev/null)" || fail "should exit 0 on empty host mount"
+    [ -n "$stderr_out" ] || fail "expected warning on empty host mount"
+    [ ! -d "$tmpdir/home/.gemini" ] || fail "should not create .gemini when host mount is empty"
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_empty_host_mount_warns_and_exits_zero\n'
 }
 
 test_symlink_mode_and_writeback() {
@@ -187,6 +204,48 @@ test_rolling_backups() {
     printf 'PASS: test_rolling_backups\n'
 }
 
+test_backup_pruning_spaces_and_nontimestamp() {
+    tmpdir="$(mktemp -d)"
+    host="$tmpdir/host gemini"
+    home="$tmpdir/home"
+    populate_host "$host"
+    mkdir -p "$host/.backups"
+    printf 'keep-me\n' > "$host/.backups/settings.json.bak"
+    for i in 1 2 3 4 5 6; do
+        printf '{"old":%s}\n' "$i" > "$host/.backups/settings.json.2026010100000$i"
+    done
+    write_env "$tmpdir/env" "$home" "symlink" "true" "true" "true" "true"
+
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    [ -f "$host/.backups/settings.json.bak" ] || fail "non-timestamp file settings.json.bak should not be touched"
+    count="$(ls -1 "$host/.backups"/settings.json.[0-9]* | wc -l | tr -d ' ')"
+    assert_eq "$count" "5" "timestamped backups should be pruned to 5"
+
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_backup_pruning_spaces_and_nontimestamp\n'
+}
+
+test_nonwritable_host_backup_nonfatal() {
+    if [ "$(id -u)" -eq 0 ]; then
+        printf 'SKIP: test_nonwritable_host_backup_nonfatal (running as root)\n'
+        return 0
+    fi
+    tmpdir="$(mktemp -d)"
+    host="$tmpdir/host-gemini"
+    home="$tmpdir/home"
+    populate_host "$host"
+    chmod 0555 "$host"
+    write_env "$tmpdir/env" "$home" "symlink" "true" "true" "true" "true"
+
+    stderr_out="$(ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT" 2>&1 >/dev/null)" || fail "non-writable host should not fail sync"
+    [ -n "$stderr_out" ] || fail "expected warning when backup fails"
+    [ -L "$home/.gemini/GEMINI.md" ] || fail "symlinks should still be created when backup fails"
+
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_nonwritable_host_backup_nonfatal\n'
+}
+
 test_copy_and_readonly_modes() {
     tmpdir="$(mktemp -d)"
     host="$tmpdir/host-gemini"
@@ -207,10 +266,42 @@ test_copy_and_readonly_modes() {
     ANTIGRAVITY_ENV_FILE="$tmpdir/env-ro" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
 
     [ -f "$home_ro/.gemini/GEMINI.md" ] && [ ! -L "$home_ro/.gemini/GEMINI.md" ] || fail "readonly mode should create regular file"
-    [ ! -w "$home_ro/.gemini/GEMINI.md" ] || fail "readonly mode file must not be writable"
+    python3 -c 'import os, stat, sys; mode = os.stat(sys.argv[1]).st_mode; assert not (mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)), oct(mode)' "$home_ro/.gemini/GEMINI.md"
 
     cleanup_dir "$tmpdir"
     printf 'PASS: test_copy_and_readonly_modes\n'
+}
+
+test_symlink_to_copy_preserves_host_perms() {
+    tmpdir="$(mktemp -d)"
+    host="$tmpdir/host-gemini"
+    home="$tmpdir/home"
+    populate_host "$host"
+    chmod 0644 "$host/GEMINI.md"
+    chmod 0755 "$host/config/rules"
+    chmod 0644 "$host/config/rules/r1.md"
+
+    write_env "$tmpdir/env" "$home" "symlink"
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    # Switch to readonly; host file must remain 0644 (not have write bits stripped)
+    write_env "$tmpdir/env" "$home" "readonly"
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    [ ! -L "$home/.gemini/GEMINI.md" ] || fail "GEMINI.md should no longer be a symlink"
+    python3 -c 'import os, stat, sys; mode = os.stat(sys.argv[1]).st_mode; assert (mode & stat.S_IWUSR), oct(mode)' "$host/GEMINI.md"
+
+    # Switch from readonly symlink replacement if host had 0444? No, ensure host still has u+w
+    # Also test switching from symlink -> copy when host file is 0444 (copy must not chmod host u+w)
+    chmod 0444 "$host/GEMINI.md"
+    write_env "$tmpdir/env" "$home" "symlink"
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+    write_env "$tmpdir/env" "$home" "copy"
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+    python3 -c 'import os, stat, sys; mode = os.stat(sys.argv[1]).st_mode; assert not (mode & stat.S_IWUSR), oct(mode)' "$host/GEMINI.md"
+
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_symlink_to_copy_preserves_host_perms\n'
 }
 
 test_partial_host_and_selective_flags() {
@@ -233,10 +324,15 @@ test_partial_host_and_selective_flags() {
 }
 
 test_manifest_and_install
+test_executable_scripts
 test_missing_host_mount
+test_empty_host_mount_warns_and_exits_zero
 test_symlink_mode_and_writeback
 test_idempotent_rerun
 test_preexisting_local_backup
 test_rolling_backups
+test_backup_pruning_spaces_and_nontimestamp
+test_nonwritable_host_backup_nonfatal
 test_copy_and_readonly_modes
+test_symlink_to_copy_preserves_host_perms
 test_partial_host_and_selective_flags
