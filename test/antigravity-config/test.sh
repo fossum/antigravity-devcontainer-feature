@@ -3,6 +3,7 @@ set -eu
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 FEATURE_DIR="$REPO_ROOT/src/antigravity-config"
+SYNC_SCRIPT="$FEATURE_DIR/sync-config.sh"
 
 fail() {
     printf 'FAIL: %s\n' "$1" >&2
@@ -13,6 +14,50 @@ assert_eq() {
     if [ "$1" != "$2" ]; then
         fail "expected '$2', got '$1' ($3)"
     fi
+}
+
+cleanup_dir() {
+    if [ -d "$1" ]; then
+        chmod -R u+w "$1" 2>/dev/null || true
+        rm -rf "$1"
+    fi
+}
+
+write_env() {
+    env_file="$1"
+    target_home="$2"
+    sync_mode="$3"
+    sync_rules="${4:-true}"
+    sync_skills="${5:-true}"
+    sync_settings="${6:-true}"
+    backup_on_start="${7:-true}"
+    cat > "$env_file" <<EOF
+TARGET_USER="$(id -un)"
+TARGET_HOME="$target_home"
+SYNC_MODE="$sync_mode"
+SYNC_RULES="$sync_rules"
+SYNC_SKILLS="$sync_skills"
+SYNC_SETTINGS="$sync_settings"
+BACKUP_ON_START="$backup_on_start"
+EOF
+}
+
+populate_host() {
+    host_dir="$1"
+    mkdir -p "$host_dir/config/rules" \
+             "$host_dir/config/skills/s1" \
+             "$host_dir/antigravity/skills/s2" \
+             "$host_dir/antigravity/global_workflows" \
+             "$host_dir/antigravity-cli" \
+             "$host_dir/cache"
+    printf '# Global\n' > "$host_dir/GEMINI.md"
+    printf 'rule 1\n' > "$host_dir/config/rules/r1.md"
+    printf 'skill 1\n' > "$host_dir/config/skills/s1/SKILL.md"
+    printf 'skill 2\n' > "$host_dir/antigravity/skills/s2/SKILL.md"
+    printf 'workflow 1\n' > "$host_dir/antigravity/global_workflows/w1.md"
+    printf '{"allow":["git status"]}\n' > "$host_dir/antigravity-cli/settings.json"
+    printf '{"mcpServers":{}}\n' > "$host_dir/config/mcp_config.json"
+    printf 'ephemeral\n' > "$host_dir/cache/tmp"
 }
 
 test_manifest_and_install() {
@@ -32,8 +77,6 @@ for opt in ("syncMode", "syncRules", "syncSkills", "syncSettings", "backupOnStar
 PY
 
     tmpdir="$(mktemp -d)"
-    trap 'rm -rf "$tmpdir"' EXIT
-
     PREFIX="$tmpdir" \
     _REMOTE_USER="vscode" \
     _REMOTE_USER_HOME="$tmpdir/home/vscode" \
@@ -50,9 +93,150 @@ PY
     grep -q 'TARGET_USER="vscode"' "$tmpdir/usr/local/etc/antigravity-sync.env" || fail "missing TARGET_USER"
     grep -q 'SYNC_MODE="symlink"' "$tmpdir/usr/local/etc/antigravity-sync.env" || fail "missing SYNC_MODE"
 
-    rm -rf "$tmpdir"
-    trap - EXIT
+    cleanup_dir "$tmpdir"
     printf 'PASS: test_manifest_and_install\n'
 }
 
+test_missing_host_mount() {
+    tmpdir="$(mktemp -d)"
+    write_env "$tmpdir/env" "$tmpdir/home" "symlink"
+    stderr_out="$(ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$tmpdir/does-not-exist" sh "$SYNC_SCRIPT" 2>&1)" || fail "should exit 0 on missing host mount"
+    [ -n "$stderr_out" ] || fail "expected warning on missing host mount"
+    [ ! -L "$tmpdir/home/.gemini/GEMINI.md" ] || fail "should not create dangling symlink"
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_missing_host_mount\n'
+}
+
+test_symlink_mode_and_writeback() {
+    tmpdir="$(mktemp -d)"
+    host="$tmpdir/host-gemini"
+    home="$tmpdir/home"
+    populate_host "$host"
+    write_env "$tmpdir/env" "$home" "symlink"
+
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    for rel in GEMINI.md config/rules config/skills antigravity/skills antigravity/global_workflows antigravity-cli/settings.json; do
+        [ -L "$home/.gemini/$rel" ] || fail "expected symlink for $rel"
+    done
+
+    [ ! -e "$home/.gemini/config/mcp_config.json" ] || fail "mcp_config.json must not be synced"
+    [ ! -e "$home/.gemini/cache" ] || fail "cache must not be synced"
+
+    printf 'updated from container\n' >> "$home/.gemini/GEMINI.md"
+    grep -q 'updated from container' "$host/GEMINI.md" || fail "write-back to host GEMINI.md failed"
+
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_symlink_mode_and_writeback\n'
+}
+
+test_idempotent_rerun() {
+    tmpdir="$(mktemp -d)"
+    host="$tmpdir/host-gemini"
+    home="$tmpdir/home"
+    populate_host "$host"
+    write_env "$tmpdir/env" "$home" "symlink"
+
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    [ -L "$home/.gemini/GEMINI.md" ] || fail "GEMINI.md should remain symlink"
+    [ ! -e "$home/.gemini/GEMINI.md.local.bak" ] || fail "should not create .local.bak for existing symlink"
+
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_idempotent_rerun\n'
+}
+
+test_preexisting_local_backup() {
+    tmpdir="$(mktemp -d)"
+    host="$tmpdir/host-gemini"
+    home="$tmpdir/home"
+    populate_host "$host"
+    mkdir -p "$home/.gemini"
+    printf 'local-only\n' > "$home/.gemini/GEMINI.md"
+    write_env "$tmpdir/env" "$home" "symlink"
+
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    [ -L "$home/.gemini/GEMINI.md" ] || fail "GEMINI.md should be symlink after sync"
+    [ -f "$home/.gemini/GEMINI.md.local.bak" ] || fail "missing GEMINI.md.local.bak"
+    grep -q 'local-only' "$home/.gemini/GEMINI.md.local.bak" || fail "local.bak content mismatch"
+
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_preexisting_local_backup\n'
+}
+
+test_rolling_backups() {
+    tmpdir="$(mktemp -d)"
+    host="$tmpdir/host-gemini"
+    home="$tmpdir/home"
+    populate_host "$host"
+    mkdir -p "$host/.backups"
+    for i in 1 2 3 4 5 6; do
+        printf '{"old":%s}\n' "$i" > "$host/.backups/settings.json.2026010100000$i"
+    done
+    write_env "$tmpdir/env" "$home" "symlink" "true" "true" "true" "true"
+
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    count="$(ls -1 "$host/.backups"/settings.json.* | wc -l | tr -d ' ')"
+    assert_eq "$count" "5" "rolling backup count should be pruned to 5"
+    [ ! -e "$host/.backups/settings.json.20260101000001" ] || fail "oldest backup should be pruned"
+
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_rolling_backups\n'
+}
+
+test_copy_and_readonly_modes() {
+    tmpdir="$(mktemp -d)"
+    host="$tmpdir/host-gemini"
+    home_copy="$tmpdir/home-copy"
+    home_ro="$tmpdir/home-ro"
+    populate_host "$host"
+
+    write_env "$tmpdir/env-copy" "$home_copy" "copy"
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env-copy" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    [ -f "$home_copy/.gemini/GEMINI.md" ] && [ ! -L "$home_copy/.gemini/GEMINI.md" ] || fail "copy mode should create regular file"
+    printf 'container-only\n' >> "$home_copy/.gemini/GEMINI.md"
+    if grep -q 'container-only' "$host/GEMINI.md"; then
+        fail "copy mode should not mutate host"
+    fi
+
+    write_env "$tmpdir/env-ro" "$home_ro" "readonly"
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env-ro" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    [ -f "$home_ro/.gemini/GEMINI.md" ] && [ ! -L "$home_ro/.gemini/GEMINI.md" ] || fail "readonly mode should create regular file"
+    [ ! -w "$home_ro/.gemini/GEMINI.md" ] || fail "readonly mode file must not be writable"
+
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_copy_and_readonly_modes\n'
+}
+
+test_partial_host_and_selective_flags() {
+    tmpdir="$(mktemp -d)"
+    host="$tmpdir/host-gemini"
+    home="$tmpdir/home"
+    mkdir -p "$host/config/skills/s1"
+    printf '# Partial\n' > "$host/GEMINI.md"
+    printf 'skill\n' > "$host/config/skills/s1/SKILL.md"
+    write_env "$tmpdir/env" "$home" "symlink" "true" "false" "true" "false"
+
+    ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    [ -L "$home/.gemini/GEMINI.md" ] || fail "GEMINI.md should be synced"
+    [ ! -e "$home/.gemini/config/skills" ] || fail "skills should be skipped when SYNC_SKILLS=false"
+    [ ! -L "$home/.gemini/antigravity/global_workflows" ] || fail "absent host path should not create dangling symlink"
+
+    cleanup_dir "$tmpdir"
+    printf 'PASS: test_partial_host_and_selective_flags\n'
+}
+
 test_manifest_and_install
+test_missing_host_mount
+test_symlink_mode_and_writeback
+test_idempotent_rerun
+test_preexisting_local_backup
+test_rolling_backups
+test_copy_and_readonly_modes
+test_partial_host_and_selective_flags
