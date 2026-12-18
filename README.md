@@ -21,13 +21,15 @@ Copy `src/antigravity-config/` into `.devcontainer/features/antigravity-config/`
 ```json
 {
   "features": {
-    "ghcr.io/<owner>/<repo>/antigravity-config:1": {
+    "ghcr.io/fossum/antigravity-devcontainer-feature/antigravity-config:1": {
       "syncMode": "symlink",
       "backupOnStart": true
     }
   }
 }
 ```
+
+> **Note:** After the first publish workflow runs on `main`, ensure the `antigravity-config` package visibility in GitHub Packages (GHCR) is set to **Public** if you want to pull it without `docker login ghcr.io`.
 
 ## Options
 
