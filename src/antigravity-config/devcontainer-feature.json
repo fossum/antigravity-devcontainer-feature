@@ -1,0 +1,42 @@
+{
+  "id": "antigravity-config",
+  "version": "1.0.0",
+  "name": "Antigravity Config",
+  "description": "Shares host Antigravity global rules, global skills/workflows, and CLI auto-approve settings with the dev container.",
+  "options": {
+    "syncMode": {
+      "type": "string",
+      "enum": ["symlink", "copy", "readonly"],
+      "default": "symlink",
+      "description": "How host configs are exposed in the container: symlink (live two-way write-back), copy (isolated writable copy), or readonly (isolated non-writable copy)."
+    },
+    "syncRules": {
+      "type": "boolean",
+      "default": true,
+      "description": "Share global instructions and rules (GEMINI.md and config/rules/)."
+    },
+    "syncSkills": {
+      "type": "boolean",
+      "default": true,
+      "description": "Share global skills and workflows (config/skills/, antigravity/skills/, antigravity/global_workflows/)."
+    },
+    "syncSettings": {
+      "type": "boolean",
+      "default": true,
+      "description": "Share CLI settings and auto-approve rules (antigravity-cli/settings.json)."
+    },
+    "backupOnStart": {
+      "type": "boolean",
+      "default": true,
+      "description": "Create rolling backups of host antigravity-cli/settings.json before linking in symlink mode."
+    }
+  },
+  "mounts": [
+    {
+      "source": "${localEnv:HOME}${localEnv:USERPROFILE}/.gemini",
+      "target": "/mnt/host-gemini",
+      "type": "bind"
+    }
+  ],
+  "postStartCommand": "/usr/local/bin/antigravity-sync-config"
+}
