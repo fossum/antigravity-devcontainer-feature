@@ -55,6 +55,7 @@ populate_host() {
     printf 'skill 1\n' > "$host_dir/config/skills/s1/SKILL.md"
     printf 'skill 2\n' > "$host_dir/antigravity/skills/s2/SKILL.md"
     printf 'workflow 1\n' > "$host_dir/antigravity/global_workflows/w1.md"
+    printf '{"userSettings":{"globalPermissionGrants":{"allow":["command(git status)"]}}}\n' > "$host_dir/config/config.json"
     printf '{"allow":["git status"]}\n' > "$host_dir/antigravity-cli/settings.json"
     printf '{"mcpServers":{}}\n' > "$host_dir/config/mcp_config.json"
     printf 'ephemeral\n' > "$host_dir/cache/tmp"
@@ -133,7 +134,7 @@ test_symlink_mode_and_writeback() {
 
     ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
 
-    for rel in GEMINI.md config/rules config/skills antigravity/skills antigravity/global_workflows antigravity-cli/settings.json; do
+    for rel in GEMINI.md config/rules config/skills antigravity/skills antigravity/global_workflows config/config.json antigravity-cli/settings.json; do
         [ -L "$home/.gemini/$rel" ] || fail "expected symlink for $rel"
     done
 
@@ -190,11 +191,16 @@ test_rolling_backups() {
     populate_host "$host"
     mkdir -p "$host/.backups"
     for i in 1 2 3 4 5 6; do
+        printf '{"old":%s}\n' "$i" > "$host/.backups/config.json.2026010100000$i"
         printf '{"old":%s}\n' "$i" > "$host/.backups/settings.json.2026010100000$i"
     done
     write_env "$tmpdir/env" "$home" "symlink" "true" "true" "true" "true"
 
     ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
+
+    cfg_count="$(ls -1 "$host/.backups"/config.json.* | wc -l | tr -d ' ')"
+    assert_eq "$cfg_count" "5" "rolling config.json backup count should be pruned to 5"
+    [ ! -e "$host/.backups/config.json.20260101000001" ] || fail "oldest config.json backup should be pruned"
 
     count="$(ls -1 "$host/.backups"/settings.json.* | wc -l | tr -d ' ')"
     assert_eq "$count" "5" "rolling backup count should be pruned to 5"
@@ -210,15 +216,20 @@ test_backup_pruning_spaces_and_nontimestamp() {
     home="$tmpdir/home"
     populate_host "$host"
     mkdir -p "$host/.backups"
+    printf 'keep-me\n' > "$host/.backups/config.json.bak"
     printf 'keep-me\n' > "$host/.backups/settings.json.bak"
     for i in 1 2 3 4 5 6; do
+        printf '{"old":%s}\n' "$i" > "$host/.backups/config.json.2026010100000$i"
         printf '{"old":%s}\n' "$i" > "$host/.backups/settings.json.2026010100000$i"
     done
     write_env "$tmpdir/env" "$home" "symlink" "true" "true" "true" "true"
 
     ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
 
+    [ -f "$host/.backups/config.json.bak" ] || fail "non-timestamp file config.json.bak should not be touched"
     [ -f "$host/.backups/settings.json.bak" ] || fail "non-timestamp file settings.json.bak should not be touched"
+    cfg_count="$(ls -1 "$host/.backups"/config.json.[0-9]* | wc -l | tr -d ' ')"
+    assert_eq "$cfg_count" "5" "timestamped config.json backups should be pruned to 5"
     count="$(ls -1 "$host/.backups"/settings.json.[0-9]* | wc -l | tr -d ' ')"
     assert_eq "$count" "5" "timestamped backups should be pruned to 5"
 
@@ -308,15 +319,20 @@ test_partial_host_and_selective_flags() {
     tmpdir="$(mktemp -d)"
     host="$tmpdir/host-gemini"
     home="$tmpdir/home"
-    mkdir -p "$host/config/skills/s1"
+    mkdir -p "$host/config/skills/s1" "$host/antigravity-cli"
     printf '# Partial\n' > "$host/GEMINI.md"
     printf 'skill\n' > "$host/config/skills/s1/SKILL.md"
-    write_env "$tmpdir/env" "$home" "symlink" "true" "false" "true" "false"
+    printf '{"userSettings":{}}\n' > "$host/config/config.json"
+    printf '{"allow":[]}\n' > "$host/antigravity-cli/settings.json"
+    write_env "$tmpdir/env" "$home" "symlink" "true" "false" "false" "true"
 
     ANTIGRAVITY_ENV_FILE="$tmpdir/env" HOST_GEMINI_DIR="$host" sh "$SYNC_SCRIPT"
 
     [ -L "$home/.gemini/GEMINI.md" ] || fail "GEMINI.md should be synced"
     [ ! -e "$home/.gemini/config/skills" ] || fail "skills should be skipped when SYNC_SKILLS=false"
+    [ ! -e "$home/.gemini/config/config.json" ] || fail "config/config.json should be skipped when SYNC_SETTINGS=false"
+    [ ! -e "$home/.gemini/antigravity-cli/settings.json" ] || fail "settings.json should be skipped when SYNC_SETTINGS=false"
+    [ ! -d "$host/.backups" ] || fail "backups should be skipped when SYNC_SETTINGS=false"
     [ ! -L "$home/.gemini/antigravity/global_workflows" ] || fail "absent host path should not create dangling symlink"
 
     cleanup_dir "$tmpdir"

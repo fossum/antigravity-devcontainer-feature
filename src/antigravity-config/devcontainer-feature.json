@@ -2,7 +2,7 @@
   "id": "antigravity-config",
   "version": "1.0.0",
   "name": "Antigravity Config",
-  "description": "Shares host Antigravity global rules, global skills/workflows, and CLI auto-approve settings with the dev container.",
+  "description": "Shares host Antigravity global rules, global skills/workflows, and auto-approve settings with the dev container.",
   "options": {
     "syncMode": {
       "type": "string",
@@ -23,12 +23,12 @@
     "syncSettings": {
       "type": "boolean",
       "default": true,
-      "description": "Share CLI settings and auto-approve rules (antigravity-cli/settings.json)."
+      "description": "Share settings and auto-approve rules (config/config.json and antigravity-cli/settings.json)."
     },
     "backupOnStart": {
       "type": "boolean",
       "default": true,
-      "description": "Create rolling backups of host antigravity-cli/settings.json before linking in symlink mode."
+      "description": "Create rolling backups of host config/config.json and antigravity-cli/settings.json before linking in symlink mode."
     }
   },
   "mounts": [

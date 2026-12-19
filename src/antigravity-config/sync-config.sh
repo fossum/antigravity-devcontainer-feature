@@ -36,20 +36,22 @@ if [ "$host_has_entries" -eq 0 ]; then
     exit 0
 fi
 
-backup_settings() {
-    src_settings="$HOST_DIR/antigravity-cli/settings.json"
-    [ -f "$src_settings" ] || return 0
+backup_file() {
+    rel="$1"
+    prefix="$2"
+    src_file="$HOST_DIR/$rel"
+    [ -f "$src_file" ] || return 0
 
     backup_dir="$HOST_DIR/.backups"
     ts="$(date +%Y%m%d%H%M%S)"
-    if ! mkdir -p "$backup_dir" 2>/dev/null || ! cp "$src_settings" "$backup_dir/settings.json.$ts" 2>/dev/null; then
-        printf 'antigravity-config: warning: unable to write backup to %s; continuing sync.\n' "$backup_dir" >&2
+    if ! mkdir -p "$backup_dir" 2>/dev/null || ! cp "$src_file" "$backup_dir/$prefix.$ts" 2>/dev/null; then
+        printf 'antigravity-config: warning: unable to write backup for %s to %s; continuing sync.\n' "$rel" "$backup_dir" >&2
         return 0
     fi
 
     LC_ALL=C
     export LC_ALL
-    set -- "$backup_dir"/settings.json.[0-9]*
+    set -- "$backup_dir"/"$prefix".[0-9]*
     if [ -e "$1" ]; then
         total=$#
         if [ "$total" -gt 5 ]; then
@@ -63,6 +65,11 @@ backup_settings() {
             done
         fi
     fi
+}
+
+backup_settings() {
+    backup_file "config/config.json" "config.json"
+    backup_file "antigravity-cli/settings.json" "settings.json"
 }
 
 remove_existing_dst() {
@@ -126,6 +133,7 @@ if [ "$SYNC_SKILLS" = "true" ]; then
 fi
 
 if [ "$SYNC_SETTINGS" = "true" ]; then
+    sync_item "config/config.json"
     sync_item "antigravity-cli/settings.json"
 fi
 
